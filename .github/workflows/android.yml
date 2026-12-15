@@ -16,13 +16,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract Android project
+      - name: Extract project
         shell: bash
         run: |
           mkdir -p extracted
@@ -31,14 +31,14 @@ jobs:
           PROJECT_DIR=$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n 1)
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "Gradle project not found in ZIP"
+            echo "Gradle project not found"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found: $PROJECT_DIR"
+          echo "Found: $PROJECT_DIR"
 
-      - name: Fix Java and Kotlin JVM targets
+      - name: Fix JVM targets
         shell: bash
         run: |
           python3 <<'PY'
@@ -47,61 +47,76 @@ jobs:
           from pathlib import Path
 
           root = Path(os.environ["PROJECT_DIR"])
-          files = [
-              root / "app" / "build.gradle",
-              root / "app" / "build.gradle.kts"
+          candidates = [
+              root / "app" / "build.gradle.kts",
+              root / "app" / "build.gradle"
           ]
 
-          gradle_file = next((p for p in files if p.exists()), None)
+          file = next((p for p in candidates if p.exists()), None)
+          if file is None:
+              raise SystemExit("App Gradle file not found")
 
-          if gradle_file is None:
-              raise SystemExit("app/build.gradle or app/build.gradle.kts not found")
+          text = file.read_text()
+          kts = file.name.endswith(".kts")
 
-          text = gradle_file.read_text()
-          is_kts = gradle_file.name.endswith(".kts")
+          match = re.search(r'\bandroid\s*\{', text)
+          if not match:
+              raise SystemExit("android { } block not found")
 
-          if is_kts:
-              java_block = """
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              """
-              kotlin_block = """
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-              """
-              java_pattern = r'compileOptions\s*\{[^}]*\}'
-              kotlin_pattern = r'kotlinOptions\s*\{[^}]*\}'
-          else:
-              java_block = """
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-              """
-              kotlin_block = """
-              kotlinOptions {
-                  jvmTarget = '17'
-              }
-              """
-              java_pattern = r'compileOptions\s*\{[^}]*\}'
-              kotlin_pattern = r'kotlinOptions\s*\{[^}]*\}'
+          start = match.end()
+          depth = 1
+          i = start
 
-          if re.search(java_pattern, text):
-              text = re.sub(java_pattern, java_block, text, count=1)
-          else:
-              text += "\nandroid {\n" + java_block + "\n}\n"
+          while i < len(text) and depth:
+              if text[i] == '{':
+                  depth += 1
+              elif text[i] == '}':
+                  depth -= 1
+              i += 1
 
-          if re.search(kotlin_pattern, text):
-              text = re.sub(kotlin_pattern, kotlin_block, text, count=1)
-          else:
-              text += "\n" + kotlin_block + "\n"
+          if depth:
+              raise SystemExit("Invalid android block")
 
-          gradle_file.write_text(text)
-          print("Updated:", gradle_file)
-          print("Java target and Kotlin target set to 17")
+          body = text[start:i-1]
+
+          java_block = (
+              'compileOptions {\n'
+              '    sourceCompatibility = JavaVersion.VERSION_17\n'
+              '    targetCompatibility = JavaVersion.VERSION_17\n'
+              '}'
+          ) if kts else (
+              'compileOptions {\n'
+              '    sourceCompatibility JavaVersion.VERSION_17\n'
+              '    targetCompatibility JavaVersion.VERSION_17\n'
+              '}'
+          )
+
+          kotlin_block = (
+              'kotlinOptions {\n'
+              '    jvmTarget = "17"\n'
+              '}'
+          ) if kts else (
+              "kotlinOptions {\n"
+              "    jvmTarget = '17'\n"
+              "}"
+          )
+
+          def replace_or_add(body, name, replacement):
+              pattern = re.compile(
+                  r'\b' + name + r'\s*\{[^{}]*\}',
+                  re.DOTALL
+              )
+              if pattern.search(body):
+                  return pattern.sub(replacement, body, count=1)
+              return body.rstrip() + "\n\n    " + replacement + "\n"
+
+          body = replace_or_add(body, "compileOptions", java_block)
+          body = replace_or_add(body, "kotlinOptions", kotlin_block)
+
+          text = text[:start] + body + text[i-1:]
+          file.write_text(text)
+
+          print("Fixed JVM targets in:", file)
           PY
 
       - name: Setup Gradle
@@ -110,23 +125,19 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build APK
-        shell: bash
         run: |
           gradle -p "$PROJECT_DIR" :app:assembleDebug --stacktrace
 
       - name: Find APK
-        id: apk
-        shell: bash
         run: |
           APK=$(find "$PROJECT_DIR/app/build/outputs/apk" -name '*.apk' -type f | head -n 1)
 
           if [ -z "$APK" ]; then
-            echo "APK file not found"
+            echo "APK not found"
             exit 1
           fi
 
           echo "APK_PATH=$APK" >> "$GITHUB_ENV"
-          echo "APK found: $APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
